@@ -10,8 +10,10 @@
 import numpy as np
 import os
 import sys
+import threading
 
 import tkinter as tk
+import tkinter.ttk as ttk
 from tkinter import filedialog, messagebox, scrolledtext
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -30,7 +32,6 @@ except Exception:
 OUT = sheet.output_dir()                    # exe/脚本目录下的 output/
 CUT_DIR = os.path.join(OUT, "cut")
 TTF_PATH = os.path.join(OUT, "MyFont.ttf")
-MAPPING_PATH = os.path.join(OUT, "mapping.json")
 
 _state = {"chars": [], "images": [], "thumbs": []}
 _wins = {}                                  # 工具窗口单例: 名字 → Toplevel
@@ -67,21 +68,64 @@ def log(msg):
     txt.configure(state="disabled")
 
 
-def load_mapping_safe():
-    if not os.path.exists(MAPPING_PATH):
-        return None
-    return extract.load_mapping(MAPPING_PATH)
+def ui_log(msg):
+    """线程安全的日志输出(工作线程经 ROOT.after 回主线程)。"""
+    try:
+        ROOT.after(0, lambda: log(msg))
+    except Exception:
+        pass
+
+
+class _ProgressWin:
+    """识别进度小窗: 文件/页信息 + 进度条 + 当前步骤。
+
+    所有 UI 更新经 win.after 回主线程, 方法可安全地在工作线程中调用。
+    """
+
+    def __init__(self, title, total):
+        self.win = tk.Toplevel(ROOT)
+        self.win.title("识别进度")
+        self.win.attributes("-topmost", True)
+        self.win.geometry("430x110")
+        tk.Label(self.win, text=title, wraplength=390, justify="left",
+                 anchor="w").pack(fill="x", padx=10, pady=(10, 4))
+        self.bar = ttk.Progressbar(self.win, maximum=max(total, 1), value=0)
+        self.bar.pack(fill="x", padx=10)
+        self.step = tk.Label(self.win, text="读取/识别角点…", anchor="w")
+        self.step.pack(fill="x", padx=10, pady=4)
+
+    def _ui(self, fn):
+        try:
+            self.win.after(0, fn)
+        except Exception:
+            pass
+
+    def set_bar(self, done):
+        self._ui(lambda: self.bar.configure(value=done))
+
+    def set_step(self, text):
+        self._ui(lambda: self.step.configure(text=text))
+
+    def close(self):
+        self._ui(lambda: self.win.destroy())
 
 
 # ---------------- 诊断弹窗 ----------------
 def show_diagnosis(r):
-    """弹窗: 逐框矫正图(已内嵌绿圈定位符/蓝框字框标记),
-    并列出条码失败等原因。"""
+    """弹窗: 显示与磁盘上诊断图片一致的内容, 并列出条码失败等原因。"""
     import cv2
     rect = r.get("rect")
+    diag_png = os.path.join(OUT, "诊断.png")
     if rect is None:
-        return
-    img = rect if rect.ndim == 3 else cv2.cvtColor(rect, cv2.COLOR_GRAY2BGR)
+        # 全部失败时 extract 只存了失败框诊断图, 直接显示它
+        alt = os.path.join(OUT, "诊断_失败框.png")
+        if not os.path.exists(alt):
+            return
+        diag_png = alt
+    else:
+        img = rect if rect.ndim == 3 else cv2.cvtColor(rect,
+                                                       cv2.COLOR_GRAY2BGR)
+        cv2.imencode(".png", img)[1].tofile(diag_png)
     lines = ["矫正后画面: 检出定位符 %d 个, 字框 %d 个"
              % (len(r.get("marks", [])), len(r.get("cells", [])))]
     if r["unknown"]:
@@ -89,9 +133,6 @@ def show_diagnosis(r):
     if r["skipped"]:
         lines.append("跳过: " + "; ".join(r["skipped"][:4]))
     lines.append("绿圈=检出的定位符, 蓝框=配对的字框")
-    # 标注图存盘, 弹窗里显示
-    diag_png = os.path.join(OUT, "诊断.png")
-    cv2.imencode(".png", img)[1].tofile(diag_png)
 
     top = tk.Toplevel(ROOT)
     top.title("识别诊断")
@@ -105,24 +146,28 @@ def show_diagnosis(r):
         im.thumbnail((460, 640))
         ph = ImageTk.PhotoImage(im)
         canvas.create_image(0, 0, image=ph, anchor="nw")
-        _state["thumbs"].append(ph)          # 防止被 GC
     else:
         ph = tk.PhotoImage(file=diag_png)
         ph = ph.subsample(max(1, ph.width() // 470))
         canvas.create_image(0, 0, image=ph, anchor="nw")
-        _state["thumbs"].append(ph)
+    # 引用必须挂在窗口上: 放进 _state["thumbs"] 会被随后的
+    # refresh_previews 清空, PhotoImage 被 GC 后画布就变一片空白
+    top._diag_img = ph
 
 
 # ---------------- 自动识别 ----------------
-def process_image(path):
-    """对一张采集图执行 矫正→裁切(自动覆盖旧字), 刷新预览。"""
-    mapping = load_mapping_safe()
-    if mapping is None:
-        log("请先生成练习纸(mapping.json 不存在)")
-        return
+def process_image(path, progress=None):
+    """识别单张图: 矫正→裁切→保存(阻塞调用, 可在工作线程中执行)。
+
+    progress(step, done, total): 可选进度回调(工作线程里调用)。
+    日志与预览刷新经 ROOT.after 回主线程。
+    """
     try:
         gray, finders, mmpp = imaging.preprocess(path)
-        r = extract.extract_all(gray, finders, mmpp, mapping, CUT_DIR)
+        if progress:
+            progress("读取/识别角点", len(finders), len(finders))
+        r = extract.extract_all(gray, finders, mmpp, CUT_DIR, OUT,
+                                progress=progress)
         # 黑点未检出 = 空位上的假角点组合被防御性拦截, 属正常现象不提示;
         # 只有真实失败(条码无效/环缺失等)才报告
         real = [s for s in r["skipped"] if not s.startswith("黑点未检出")]
@@ -131,31 +176,113 @@ def process_image(path):
             len(r["written"]))
         if real:
             msg += "; 跳过 %d 个" % len(real)
-        log(msg)
+        ui_log(msg)
         if r["unknown"]:
-            log("提示: " + "; ".join(r["unknown"][:3]))
+            ui_log("提示: " + "; ".join(r["unknown"][:3]))
         if real:
-            log("跳过: " + "; ".join(real[:3]))
+            ui_log("跳过: " + "; ".join(real[:3]))
         if r["cells"] == 0:
-            log("未检测到字框: 请确认拍摄的是最新版练习纸, "
-                "且至少一个完整字框(左上/右上/左下定位标记)在画面内。")
+            ui_log("未检测到字框: 请确认拍摄的是最新版练习纸, "
+                   "且至少一个完整字框(左上/右上/左下定位标记)在画面内。")
         if not r["written"]:
-            show_diagnosis(r)
+            ROOT.after(0, lambda: show_diagnosis(r))
     except Exception as e:
-        log("识别失败 %s: %s" % (os.path.basename(path), e))
-    refresh_previews()
+        ui_log("识别失败 %s: %s" % (os.path.basename(path), e))
+    ROOT.after(0, refresh_previews)
+
+
+_proc_thread = None
+
+
+def process_image_async(paths):
+    """后台线程识别若干张图 + 进度小窗(不冻结主窗口)。"""
+    global _proc_thread
+    if _proc_thread and _proc_thread.is_alive():
+        ui_log("正在处理中, 请等待当前任务完成")
+        return
+    paths = list(paths)
+    if not paths:
+        return
+    mm = int(WRITE_CM.get()) * 10
+    sheet.apply_layout(mm)                  # 需与打印的练习纸一致
+    title = "识别 %s" % os.path.basename(paths[0])
+    if len(paths) > 1:
+        title += " (共 %d 张)" % len(paths)
+    pw = _ProgressWin(title, len(paths))
+
+    def work():
+        for i, p in enumerate(paths):
+            def cb(step, done, cell_total, _i=i, _t=len(paths)):
+                pw.set_step("第%d/%d张  %s %d/%d" % (_i + 1, _t, step,
+                                                     done, cell_total))
+            process_image(p, cb)
+            pw.set_bar(i + 1)
+        pw.close()
+
+    _proc_thread = threading.Thread(target=work, daemon=True)
+    _proc_thread.start()
 
 
 def add_image(path):
     log("已添加图片: " + os.path.basename(path))
-    process_image(path)                     # 识别到直接执行, 不用单独按钮
+    process_image_async([path])             # 识别到直接执行, 不用单独按钮
+
+
+def load_pdf_async(path):
+    """后台逐页识别 PDF: 每页渲染 → 识别, 进度条按页数计(一页一个单位)。"""
+    global _proc_thread
+    if _proc_thread and _proc_thread.is_alive():
+        ui_log("正在处理中, 请等待当前任务完成")
+        return
+    try:
+        import fitz
+        doc = fitz.open(path)
+    except Exception as e:
+        ui_log("PDF 打开失败: %s" % e)
+        return
+    total = len(doc)
+    mm = int(WRITE_CM.get()) * 10
+    sheet.apply_layout(mm)
+    pw = _ProgressWin("识别 %s (%d 页)" % (os.path.basename(path), total),
+                      total)
+    png = os.path.join(OUT, "pdf_page.png")   # 固定文件名覆写
+
+    def work():
+        import cv2
+        for i in range(total):
+            pix = doc[i].get_pixmap(dpi=300)
+            arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+                pix.height, pix.width, pix.n)
+            cv2.imencode(".png", arr)[1].tofile(png)
+
+            def cb(step, done, cell_total, _i=i, _t=total):
+                pw.set_step("第%d/%d页  %s %d/%d" % (_i + 1, _t, step,
+                                                     done, cell_total))
+            process_image(png, cb)
+            pw.set_bar(i + 1)
+        doc.close()
+        pw.close()
+
+    _proc_thread = threading.Thread(target=work, daemon=True)
+    _proc_thread.start()
 
 
 def pick_images():
     paths = filedialog.askopenfilenames(
-        title="选择扫描件/照片", filetypes=[("图片", "*.png *.jpg *.jpeg *.bmp")])
+        title="选择扫描件/照片/PDF/TXT",
+        filetypes=[("可识别文件", "*.png *.jpg *.jpeg *.bmp *.pdf *.txt"),
+                   ("全部", "*.*")])
+    img_paths = []
     for p in paths:
-        add_image(p)
+        ext = os.path.splitext(p)[1].lower()
+        if ext == ".pdf":
+            load_pdf_async(p)
+        elif ext == ".txt":
+            load_txt_file(p)
+        else:
+            img_paths.append(p)
+    if img_paths:
+        process_image_async(img_paths)
 
 
 def cam_capture():
@@ -163,7 +290,7 @@ def cam_capture():
     try:
         p = capture.capture_camera(OUT)
         if p:
-            process_image(p)
+            process_image_async([p])
     except Exception as e:
         messagebox.showerror("HandFont", str(e))
 
@@ -175,7 +302,7 @@ def screen_capture():
     try:
         p = capture.live_screen(
             OUT, parent=ROOT,
-            on_capture=lambda p: process_image(p),
+            on_capture=lambda p: process_image_async([p]),
             register=lambda w: _wins.__setitem__("live", w))
     except Exception as e:
         messagebox.showerror("HandFont", str(e))
@@ -199,7 +326,14 @@ def import_ttf():
 def on_drop(event):
     for p in ROOT.tk.splitlist(event.data):
         p = p.strip("{}")
-        if os.path.isfile(p):
+        if not os.path.isfile(p):
+            continue
+        ext = os.path.splitext(p)[1].lower()
+        if ext == ".pdf":
+            load_pdf_async(p)
+        elif ext == ".txt":
+            load_txt_file(p)
+        else:
             add_image(p)
 
 
@@ -220,12 +354,6 @@ def refresh_previews():
     _state["thumbs"] = []
     if not os.path.isdir(CUT_DIR):
         return
-    mapping = load_mapping_safe()
-    charmap = {}
-    if mapping:
-        for pg in mapping["pages"]:
-            for b in pg["boxes"]:
-                charmap[b["hex"]] = b.get("char", "")
     hexnames = sorted(f for f in os.listdir(CUT_DIR)
                       if f.lower().endswith(".png")
                       and len(os.path.splitext(f)[0]) == 4
@@ -247,13 +375,8 @@ def refresh_previews():
             _state["thumbs"].append(ph)      # 防止被 GC
         except Exception:
             tk.Label(cell, text="?", width=10, height=4).pack()
-        # 标签优先取 mapping; 缺失时用文件名兜底(hex 即 Unicode 码点)
-        ch = charmap.get(hexname)
-        if not ch:
-            try:
-                ch = chr(int(hexname[:4], 16))
-            except (ValueError, OverflowError):
-                ch = "?"
+        # 标签: 文件名即 Unicode 码点(hex)
+        ch = chr(int(hexname[:4], 16))
         tk.Label(cell, text=ch + "\n" + hexname,
                  font=("Segoe UI", 8)).pack()
         tk.Button(cell, text="✕", font=("Segoe UI", 7), padx=2,
@@ -264,23 +387,6 @@ def refresh_previews():
         tk.Label(prev_inner, text="…还有 %d 字" % hidden,
                  font=("Segoe UI", 9)).pack(side="left", padx=6)
     cnt.configure(text="已裁切 %d 字" % len(hexnames))
-    # mapping.json 与 cut/ 同步: 字形被删除后字框清单随之收紧
-    # (顺序沿用原 mapping, 新增的按码点序补在后面)
-    hexset = _cut_hexset()
-    ordered = []
-    if mapping:
-        for pg in mapping["pages"]:
-            for b in pg["boxes"]:
-                h = b["hex"].upper()
-                if h in hexset and h not in ordered:
-                    ordered.append(h)
-    for h in sorted(hexset):
-        if h not in ordered:
-            ordered.append(h)
-    try:
-        sheet.write_mapping([chr(int(h, 16)) for h in ordered], MAPPING_PATH)
-    except OSError as e:
-        log("mapping.json 刷新失败(被占用): %s" % e)
     prev_canvas.update_idletasks()
     prev_canvas.configure(scrollregion=prev_canvas.bbox("all"))
 
@@ -288,12 +394,10 @@ def refresh_previews():
 # ---------------- 打包 TTF ----------------
 def build_font():
     try:
-        mapping = load_mapping_safe()
-        chars = _state["chars"] or [b["char"]
-                                    for pg in mapping["pages"]
-                                    for b in pg["boxes"]]
+        chars = [chr(int(h, 16)) for h in sorted(_cut_hexset())]
         import cv2
-        glyphs = {}
+        # 先读全部字形 → 按模式裁边界 → 矢量化
+        imgs = {}
         for hexname in sorted(os.listdir(CUT_DIR)):
             if not hexname.lower().endswith(".png"):
                 continue
@@ -302,10 +406,28 @@ def build_font():
             if len(stem) != 4 or any(
                     c not in "0123456789ABCDEFabcdef" for c in stem):
                 continue
-            cp = int(stem, 16)
             img = np_fromfile_img(os.path.join(CUT_DIR, hexname))
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            g = vector.glyph_from_image(gray, upem=1000)
+            imgs[int(stem, 16)] = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        if CROP_MIN.get():
+            # 勾选: 每字裁到自身墨迹最小框(补白成方形防变形)
+            cropped = {cp: vector.crop_ink(g) for cp, g in imgs.items()}
+            log("裁剪: 每字单独裁到最小框")
+        else:
+            # 默认: 全字库共用一块公共边界(交边缘外侧无任何字的像素,
+            # 统一裁掉不切掉像素)
+            box = vector.common_bbox(imgs.values())
+            if box:
+                cropped = {cp: vector.crop_box(g, box)
+                           for cp, g in imgs.items()}
+                log("裁剪: 全字库公共边界 x[%d,%d] y[%d,%d]"
+                    % (box[0], box[2], box[1], box[3]))
+            else:
+                cropped = imgs
+                log("裁剪: 无公共交集, 保持原样")
+        glyphs = {}
+        for cp, gray in cropped.items():
+            g = vector.glyph_from_image(gray, upem=1000,
+                                        bold=BOLD.get())
             if g:
                 glyphs[cp] = g
         if not glyphs:
@@ -346,6 +468,23 @@ chars_box = tk.Text(ROOT, height=4)
 chars_box.pack(fill="x", padx=8)
 chars_box.insert("1.0", "U+4E00-U+4E0B 你好世界")
 
+# 写字区边长(1/2/3cm): 行列数/字框大小按边长自动安排
+WRITE_CM = tk.StringVar(value="2")
+_row0 = tk.Frame(ROOT)
+_row0.pack(fill="x", padx=8, pady=(4, 0))
+tk.Label(_row0, text="写字区边长:").pack(side="left")
+ttk.Combobox(_row0, textvariable=WRITE_CM, values=["1", "2", "3"],
+             width=3, state="readonly").pack(side="left", padx=4)
+tk.Label(_row0, text="cm(行列数与字框大小自动安排)").pack(side="left")
+# 字形裁剪模式: 勾选=每字裁到自身墨迹最小框; 不勾=全字库公共边界(不切像素)
+CROP_MIN = tk.BooleanVar(value=False)
+tk.Checkbutton(_row0, text="打包时每字单独裁到最小",
+               variable=CROP_MIN).pack(side="right")
+# 加粗模式: 勾选=打包时把细小笔画膨胀得粗一点
+BOLD = tk.BooleanVar(value=False)
+tk.Checkbutton(_row0, text="加粗模式",
+               variable=BOLD).pack(side="right")
+
 
 def gen_sheet():
     from handfont.chars import parse_chars
@@ -353,6 +492,8 @@ def gen_sheet():
     if not _state["chars"]:
         messagebox.showwarning("HandFont", "字符清单为空")
         return
+    # 写字区边长(1/2/3cm) → 自动安排行列数与字框大小
+    l = sheet.apply_layout(int(WRITE_CM.get()) * 10)
     # 勾选"只生成未写过的字": 已有裁切字形的字符不进练习纸
     if ONLY_NEW.get():
         todo = [c for c in _state["chars"]
@@ -366,7 +507,7 @@ def gen_sheet():
         _state["chars"] = todo
     pdf = os.path.join(OUT, "sheet.pdf")
     try:
-        n = sheet.generate_pdf(_state["chars"], pdf, MAPPING_PATH)
+        n = sheet.generate_pdf(_state["chars"], pdf)
     except OSError as e:
         log("生成失败: %s(文件可能被查看器占用, 关闭后重试)" % e)
         return
@@ -374,15 +515,8 @@ def gen_sheet():
     log("请打印后手写, 再采集图片。")
 
 
-def import_txt():
-    """导入 TXT 文件 → 每个字符(自动去重)生成练习纸 PDF。
-
-    不把原文整段塞进输入框(大文件会卡), 只填去重后的字符清单。
-    """
-    path = filedialog.askopenfilename(
-        title="选择要导入的 TXT", filetypes=[("文本", "*.txt")])
-    if not path:
-        return
+def load_txt_file(path):
+    """读入 TXT → 每个字符(自动去重)生成练习纸 PDF。"""
     try:
         try:
             text = open(path, encoding="utf-8").read()
@@ -400,6 +534,18 @@ def import_txt():
         gen_sheet()
     except Exception as e:
         log("导入失败: %s" % e)
+
+
+def import_txt():
+    """导入 TXT 文件 → 每个字符(自动去重)生成练习纸 PDF。
+
+    不把原文整段塞进输入框(大文件会卡), 只填去重后的字符清单。
+    """
+    path = filedialog.askopenfilename(
+        title="选择要导入的 TXT", filetypes=[("文本", "*.txt")])
+    if not path:
+        return
+    load_txt_file(path)
 
 
 def _cut_hexset():
@@ -457,12 +603,15 @@ def check_missing():
 
 
 def custom_boxes():
-    """自定义字框: 6×7 网格里每格填一个字(只能一个), 按位置生成 PDF。"""
+    """自定义字框: 网格里每格填一个字(只能一个), 按位置生成 PDF。"""
     if _focus_or_none("custom"):
         return
+    # 网格随当前边长档位
+    sheet.apply_layout(int(WRITE_CM.get()) * 10)
     win = tk.Toplevel(ROOT)
     _wins["custom"] = win
-    win.title("自定义字框 - 每格输入一个字符, 留空 = 不放字框")
+    win.title("自定义字框(%d×%d, %dcm 字框) - 每格一个字, 留空不放"
+              % (sheet.COLS, sheet.ROWS, int(sheet.WRITE / 10)))
     win.attributes("-topmost", True)
     tk.Label(win, text="在格子里输入字符(每格只能一个)，"
                        "对应练习纸上的位置；留空的格子不放字框。",
@@ -490,7 +639,7 @@ def custom_boxes():
         chars_box.delete("1.0", "end")
         chars_box.insert("1.0", "".join(placed))
         pdf = os.path.join(OUT, "sheet.pdf")
-        n = sheet.generate_pdf(chars, pdf, MAPPING_PATH)
+        n = sheet.generate_pdf(chars, pdf)
         log("已生成自定义练习纸: %d 字框, %d 页" % (len(placed), n))
         win.destroy()
 
@@ -521,7 +670,7 @@ tk.Checkbutton(btnrow2, text="只生成未写过的字", variable=ONLY_NEW).pack
 
 btnrow = tk.Frame(ROOT)
 btnrow.pack(fill="x")
-tk.Button(btnrow, text="上传图片(自动识别)",
+tk.Button(btnrow, text="📂 上传txt/pdf(自动识别)",
           command=pick_images).pack(side="left", expand=True, fill="x", padx=4)
 tk.Button(btnrow, text="📸 摄像头采集(空格拍照)",
           command=cam_capture).pack(side="left", expand=True, fill="x", padx=4)

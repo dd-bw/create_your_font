@@ -113,6 +113,77 @@ def vectorize_svg(svg_path, upem=1000):
     return contours or None
 
 
-def glyph_from_image(binimg, upem=1000):
-    """二值字形图 → glyph(或 None)。"""
+def bolden(binimg, strength=None):
+    """加粗: 对二值字形图(白底黑字)做小核膨胀, 细笔画变粗一点。
+
+    strength: 膨胀半径(px), 默认随图尺寸取 ~1.2%(160px 图 ≈ 2px)。
+    """
+    if strength is None:
+        strength = max(1, int(round(max(binimg.shape) * 0.012)))
+    k = strength * 2 + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    ink = 255 - binimg
+    return 255 - cv2.dilate(ink, kernel)
+
+
+def glyph_from_image(binimg, upem=1000, bold=False):
+    """二值字形图 → glyph(或 None)。bold=True 时笔画加粗。"""
+    if bold:
+        binimg = bolden(binimg)
     return vectorize_glyph(binimg, upem)
+
+
+# ---- 打包前裁剪: 收紧字形边界(完整写字区 → 实际墨迹区域) ----
+
+def ink_bbox(binimg, thresh=128):
+    """二值字形图(白底黑字)的墨迹包围盒 (x0, y0, x1, y1) 含端点。
+
+    无墨迹返回 None。
+    """
+    fg = 255 - binimg
+    fg = cv2.threshold(fg, thresh, 255, cv2.THRESH_BINARY)[1]
+    ys, xs = np.nonzero(fg)
+    if not len(xs):
+        return None
+    return int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+
+
+def common_bbox(binimgs):
+    """所有字形墨迹的公共包围盒 = 各字 bbox 的并集。
+
+    左边界取各字最左像素横坐标的最小值(该值左侧没有任何字的像素),
+    右/上/下边界同理取最大值; 按它把四周公共空白统一裁掉,
+    一个像素都不切。无字形返回 None。
+    """
+    boxes = [b for b in (ink_bbox(im) for im in binimgs) if b]
+    if not boxes:
+        return None
+    return (min(b[0] for b in boxes), min(b[1] for b in boxes),
+            max(b[2] for b in boxes), max(b[3] for b in boxes))
+
+
+def _square_pad(img):
+    """裁剪后补白成正方形(居中): 保证 x/y 等比缩放, 字形不变形。"""
+    h, w = img.shape
+    s = max(w, h)
+    if h == s and w == s:
+        return img
+    out = np.full((s, s), 255, dtype=np.uint8)
+    oy, ox = (s - h) // 2, (s - w) // 2
+    out[oy:oy + h, ox:ox + w] = img
+    return out
+
+
+def crop_ink(binimg):
+    """模式一: 裁到该字自身墨迹最小框(补白成方形防变形)。"""
+    b = ink_bbox(binimg)
+    if not b:
+        return binimg
+    x0, y0, x1, y1 = b
+    return _square_pad(binimg[y0:y1 + 1, x0:x1 + 1])
+
+
+def crop_box(binimg, box):
+    """模式二: 按全字库公共包围盒统一裁剪(所有字同一块边界, 不切像素)。"""
+    x0, y0, x1, y1 = box
+    return _square_pad(binimg[y0:y1 + 1, x0:x1 + 1])

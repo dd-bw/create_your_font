@@ -8,7 +8,6 @@
 倾斜与近大远小) → 矫正图上以四边交替环校验框位(防三点错位假框)
 → 读条码 → 按码点裁剪保存。
 """
-import json
 import os
 import cv2
 import numpy as np
@@ -18,23 +17,12 @@ from . import sheet as layout
 RENDER_PX_MM = 8  # 矫正画布分辨率(px/mm)
 
 
-def load_mapping(path):
-    """读取 mapping.json → dict(文件不存在返回 None)。"""
-    if not os.path.exists(path):
-        return None
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
-
-
 def _otsu(roi):
-    """局部二值化: 黑=笔迹(含中灰), 白=纸。
+    """局部二值化: 黑白边界固定 #848484(132)。
 
-    Otsu 阈值限制在 [170, 230]: 下限保证 #A0A0A0(160) 这类
-    中灰笔迹恰好算黑, 上限避免把纸面噪声算成黑。
+    灰度 < 132 判黑(笔迹), ≥ 132 判白(纸面)。
     """
-    t, _ = cv2.threshold(roi, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    t = min(max(t, 170), 230)
-    _, b = cv2.threshold(roi, t, 255, cv2.THRESH_BINARY)
+    _, b = cv2.threshold(roi, 0x84, 255, cv2.THRESH_BINARY)
     return b
 
 
@@ -64,8 +52,13 @@ def read_barcode_band(band):
 
 def _pair_cells(finders):
     """粗配对(旋转±45°/局部尺度容错): 每个定位符视作左上锚点, 在右侧
-    ±45° 扇形内找距离≈(WRITE+F)×局部比例的定位符为右上, 下方 ±45°
-    扇形内找左下, 构成 L 形候选。返回 [(tl, tr, bl)] (px)。"""
+    ±45° 扇形与下方 ±45° 扇形内逐组尝试距离≈(WRITE+F)×局部比例的定位符
+    组合为右上/左下, 构成 L 形候选。返回 [(tl, tr, bl)] (px)。
+
+    注意: Micro QR 的角块图案与真定位符尺寸接近(约 0.8 倍), 可能比真
+    右上更近——因此不能只取最近的一个, 必须按距离逐组尝试所有候选组合,
+    每组过"两腿等长+互相垂直"校验, 保证每个由不同角点组成的字框都能
+    得到属于自己的一组矫正参数。"""
     D = layout.WRITE + layout.FINDER
     fs = [(f[0], f[1], f[3]) for f in finders]
     out = []
@@ -76,8 +69,7 @@ def _pair_cells(finders):
         s0 = au / 7.0 / layout.MODULE     # 该定位符的局部像素密度(px/mm)
         d0 = D * s0
         lo, hi = (0.6 * d0) ** 2, (1.5 * d0) ** 2
-        tr = bl = None
-        btr = bbl = None
+        tr_c, bl_c = [], []
         for bx, by, bu in fs:
             if (bx, by) == (ax, ay):
                 continue
@@ -86,18 +78,31 @@ def _pair_cells(finders):
             if d2 < lo or d2 > hi:
                 continue
             if dx > 0 and abs(dy) <= dx:      # 右侧 ±45° 扇形
-                if btr is None or d2 < btr:
-                    btr, tr = d2, (bx, by)
+                tr_c.append((d2, bx, by))
             elif dy > 0 and abs(dx) <= dy:    # 下方 ±45° 扇形
-                if bbl is None or d2 < bbl:
-                    bbl, bl = d2, (bx, by)
-        if tr is not None and bl is not None:
-            # L 形必须直角等腰: 两腿与锚点距离应一致。挡掉
-            # "右上角+左下角+字符码"凑成的假 L(两腿比例悬殊)
-            if btr > 2 * bbl or bbl > 2 * btr:
-                continue
+                bl_c.append((d2, bx, by))
+        if not tr_c or not bl_c:
+            continue
+        tr_c.sort(key=lambda t: t[0])
+        bl_c.sort(key=lambda t: t[0])
+        found = []
+        for d2t, tx, ty in tr_c:              # 距离近的组合优先
+            for d2b, cx, cy in bl_c:
+                # L 形两腿须等长(容差 2 倍)且互相垂直(夹角 ≥ ~60°),
+                # 挡掉 Micro QR 角块凑成的假 L
+                if d2t > 4 * d2b or d2b > 4 * d2t:
+                    continue
+                dot = (tx - ax) * (cx - ax) + (ty - ay) * (cy - ay)
+                if abs(dot) > 0.5 * (d2t * d2b) ** 0.5:
+                    continue
+                found.append((d2t + d2b, (ax, ay), (tx, ty), (cx, cy)))
+        if found:
             seen.add((int(ax), int(ay)))
-            out.append(((ax, ay), tr, bl))
+            # 每个锚点保留最多 6 个候选组合(按距离排序): 由 extract_all
+            # 逐组合从原图重新矫正并判断, 直到某个组合识别成功
+            found.sort(key=lambda t: t[0])
+            for _, a, t_, b_ in found[:6]:
+                out.append((a, t_, b_))
     return out
 
 
@@ -114,19 +119,18 @@ def _rotate_image(img, deg):
                           borderValue=255)
 
 
-def extract_all(gray, finders, mm_per_px, mapping, out_dir):
+def extract_all(gray, finders, mm_per_px, out_dir, diag_dir=None, progress=None):
     """配对字框 → 逐框透视转正(变形四边形→标准正方形) → 读条码 → 裁剪。
+
+    所有条码解码成功的字框全部收录(每个字的编号与 Unicode 码点唯一
+    对应), 不需要任何外部清单文件。
+    progress(step, done, total): 可选进度回调, 每框各阶段完成后调用。
 
     返回 {"written": [hex...], "skipped": [...], "unknown": [...],
     "cells": [(四角 px)...], "marks": finders, "rect": 诊断拼图}。
     """
     os.makedirs(out_dir, exist_ok=True)
-    known = {}
-    if mapping:
-        for pg in mapping.get("pages", []):
-            for b in pg.get("boxes", []):
-                known[b["hex"]] = b.get("char", "")
-
+    diag = diag_dir or out_dir
     written, skipped, unknown = [], [], []
     cells = []
     F = layout.FINDER
@@ -154,7 +158,21 @@ def extract_all(gray, finders, mm_per_px, mapping, out_dir):
                 gray, finders, pairs = g2, f2, p2
                 break
 
-    for tl, tr, bl in pairs:
+    # 同一锚点的候选组合连续排列; 成功后跳过同锚点的剩余组合
+    last_of = set()                     # 每个锚点最后一个组合的下标
+    for i, p in enumerate(pairs):
+        if i + 1 >= len(pairs) or pairs[i + 1][0] != p[0]:
+            last_of.add(i)
+    finished = set()                    # 已成功识别的锚点
+    done = 0
+    total = len(set(p[0] for p in pairs))
+    for idx, (tl, tr, bl) in enumerate(pairs):
+        if tl in finished:
+            continue
+        if idx == 0 or pairs[idx - 1][0] != tl:
+            done += 1
+            if progress:
+                progress("识别字码", done, total)
         # ---- 第一遍: 3 点仿射, 本框定位符中心 → 标准位置 ----
         # (仿射在 3 点处精确: 上边严格水平、左边严格竖直)
         srcq = np.float32([tl, tr, bl])
@@ -233,20 +251,19 @@ def extract_all(gray, finders, mm_per_px, mapping, out_dir):
             c, dot_blobs = _dot_center(int(round(3.0 * r)))
         # ---- 黑点必须检出: 4 点透视才完整, 无黑点的配对不可信 ----
         if c is None:
-            skipped.append("黑点未检出@(%d,%d)" % (int(tl[0]), int(tl[1])))
-            if os.environ.get("HF_DEBUG"):
-                print("NODOT(%d,%d) blobs=%s" % (
-                    int(tl[0]), int(tl[1]), dot_blobs))
-            # 诊断图(二值化): 蓝框=裁剪区, 红框=黑点搜索范围
-            vis = cv2.cvtColor(_otsu(warp), cv2.COLOR_GRAY2BGR)
-            fxc, fyc = m_x + F2p, m_y + F2p
-            cv2.rectangle(vis, (fxc, fyc), (fxc + S, fyc + S), (255, 0, 0), 2)
-            cv2.rectangle(vis, (zx0 - 24, zy0 - 24),
-                          (zx0 + zr + 24, zy0 + zr + 24), (0, 0, 255), 2)
-            if fail_vis is None:
-                fail_vis = vis
-            cv2.imencode(".png", vis)[1].tofile(
-                os.path.join(out_dir, "诊断_失败框.png"))
+            if idx in last_of:     # 仅记录锚点最后一个组合的失败
+                skipped.append("黑点未检出@(%d,%d)" % (int(tl[0]), int(tl[1])))
+                # 诊断图(二值化): 蓝框=裁剪区, 红框=黑点搜索范围
+                vis = cv2.cvtColor(_otsu(warp), cv2.COLOR_GRAY2BGR)
+                fxc, fyc = m_x + F2p, m_y + F2p
+                cv2.rectangle(vis, (fxc, fyc), (fxc + S, fyc + S),
+                              (255, 0, 0), 2)
+                cv2.rectangle(vis, (zx0 - 24, zy0 - 24),
+                              (zx0 + zr + 24, zy0 + zr + 24), (0, 0, 255), 2)
+                if fail_vis is None:
+                    fail_vis = vis
+                cv2.imencode(".png", vis)[1].tofile(
+                    os.path.join(diag, "诊断_失败框.png"))
             continue
         # ---- 4 点透视(黑点为第 4 对应点, 矫正图坐标系内完成) ----
         dstq = np.float32([[m_x, m_y], [m_x + Dpx, m_y],
@@ -288,6 +305,34 @@ def extract_all(gray, finders, mm_per_px, mapping, out_dir):
         o_l, f_l = _snap(x0p, prof, fx0)
         prof, x0p = _prof(fy0, fy0 + S, fx0 + S - bh, fx0 + S + bs, False)
         o_r, f_r = _snap(x0p, prof, fx0 + S)
+        # ---- 虚线节距校验("虚线判断"): 环带虚线的暗段数≈每边模块数的
+        # 一半; 错误的角点组合会把多个框的内容挤进同一个框, 虚线密度
+        # 明显偏高, 据此拒绝并尝试下一候选组合 ----
+        n_mod = max(4, int(round(layout.WRITE / layout.MODULE)))
+        exp_lo, exp_hi = n_mod / 4.0, n_mod * 0.75
+
+        def _dark_runs(y0_, y1_, x0_, x1_, horiz):
+            b = _otsu(warp[int(y0_):int(y1_), int(x0_):int(x1_)])
+            if b.size == 0:
+                return 0
+            dark = (b == 0)
+            line = dark.any(axis=0) if horiz else dark.any(axis=1)
+            if not line.any():
+                return 0
+            return 1 + int(np.sum(line[1:] & ~line[:-1]))
+
+        r_top = _dark_runs(fy0 + o_top - 1, fy0 + o_top + 1, fx0, fx0 + S, True)
+        r_bot = _dark_runs(fy0 + S + o_bot - 1, fy0 + S + o_bot + 1,
+                           fx0, fx0 + S, True)
+        r_lft = _dark_runs(fy0, fy0 + S, fx0 + o_l - 1, fx0 + o_l + 1, False)
+        r_rgt = _dark_runs(fy0, fy0 + S, fx0 + S + o_r - 1,
+                           fx0 + S + o_r + 1, False)
+        if not all(exp_lo <= k <= exp_hi for k in (r_top, r_bot, r_lft, r_rgt)):
+            if idx in last_of:
+                skipped.append("虚线节距异常@(%d,%d)" % (int(tl[0]), int(tl[1])))
+                if fail_vis is None:
+                    fail_vis = cv2.cvtColor(_otsu(warp), cv2.COLOR_GRAY2BGR)
+            continue
         # 吸附到环带内缘(线中心 + 半窗): 裁剪贴交替环内边缘, 虚线不进字形区
         o_top += t_px / 2.0
         o_bot -= t_px / 2.0
@@ -301,19 +346,19 @@ def extract_all(gray, finders, mm_per_px, mapping, out_dir):
                 (fx0, fy0 + S - bh, fx0 + S, fy0 + S + bw3))             # 下
         bad = any(not (0.05 <= f <= 0.95) for f in (f_top, f_l, f_r, f_bot))
         if bad:
-            skipped.append("交替环缺失(框位置错误)@(%d,%d)" % (int(tl[0]), int(tl[1])))
-            if os.environ.get("HF_DEBUG"):
-                print("SKIP(%d,%d) fracs=%s" % (int(tl[0]), int(tl[1]), fracs))
-            # 诊断图(二值化): 蓝框=裁剪区, 绿边=环带通过, 红边=环带异常
-            vis = cv2.cvtColor(_otsu(warp), cv2.COLOR_GRAY2BGR)
-            cv2.rectangle(vis, (fx0, fy0), (fx0 + S, fy0 + S), (255, 0, 0), 2)
-            for (bx0, by0, bx1, by1), fr in zip(edges, fracs):
-                color = (0, 255, 0) if 0.05 <= fr <= 0.95 else (0, 0, 255)
-                cv2.rectangle(vis, (bx0, by0), (bx1, by1), color, 1)
-            if fail_vis is None:
-                fail_vis = vis
-            cv2.imencode(".png", vis)[1].tofile(
-                os.path.join(out_dir, "诊断_失败框.png"))
+            if idx in last_of:     # 仅记录锚点最后一个组合的失败
+                skipped.append("交替环缺失(框位置错误)@(%d,%d)"
+                               % (int(tl[0]), int(tl[1])))
+                # 诊断图(二值化): 蓝框=裁剪区, 绿边=环带通过, 红边=环带异常
+                vis = cv2.cvtColor(_otsu(warp), cv2.COLOR_GRAY2BGR)
+                cv2.rectangle(vis, (fx0, fy0), (fx0 + S, fy0 + S), (255, 0, 0), 2)
+                for (bx0, by0, bx1, by1), fr in zip(edges, fracs):
+                    color = (0, 255, 0) if 0.05 <= fr <= 0.95 else (0, 0, 255)
+                    cv2.rectangle(vis, (bx0, by0), (bx1, by1), color, 1)
+                if fail_vis is None:
+                    fail_vis = vis
+                cv2.imencode(".png", vis)[1].tofile(
+                    os.path.join(diag, "诊断_失败框.png"))
             continue
         # ---- 字形: 吸附后的灰框内区域, 统一缩放到标准尺寸 ----
         top = int(round(fy0 + o_top)); bot = int(round(fy0 + S + o_bot))
@@ -330,7 +375,8 @@ def extract_all(gray, finders, mm_per_px, mapping, out_dir):
         bw[:, 0] = bw[:, -1] = 255
         # 空白判定用去边带后的内部墨量(边缘虚线残留不计入)
         inner = bw[4:S - 4, 4:S - 4]
-        if (inner == 0).mean() < 0.0015:  # 空白字框自动跳过(薄笔迹≈0.3%)
+        if (inner == 0).mean() < 0.0015:  # 空白字框(几何已正确)不再换组合
+            finished.add(tl)
             if os.environ.get("HF_DEBUG"):
                 print("BLANK(%d,%d) dark=%.4f off=(%.1f,%.1f,%.1f,%.1f) "
                       "fracs=%s" % (int(tl[0]), int(tl[1]), (bw == 0).mean(),
@@ -369,35 +415,39 @@ def extract_all(gray, finders, mm_per_px, mapping, out_dir):
             if hexname:
                 break
         if not hexname:
-            unknown.append("条码无效@(%d,%d)" % (int(tl[0]), int(tl[1])))
-            # 诊断图(二值化): 蓝框=裁剪区, 红框=条码带尝试位置
-            vis = cv2.cvtColor(_otsu(warp), cv2.COLOR_GRAY2BGR)
-            cv2.rectangle(vis, (lft, top), (rgt, bot), (255, 0, 0), 2)
-            for x0b, y0b, x1b, y1b in tried:
-                cv2.rectangle(vis, (x0b, y0b), (x1b, y1b), (0, 0, 255), 1)
-            if fail_vis is None:
-                fail_vis = vis
-            cv2.imencode(".png", vis)[1].tofile(
-                os.path.join(out_dir, "诊断_失败框.png"))
-            continue
-        if known and hexname not in known:
-            unknown.append("%s(不在当前清单中)" % hexname)
+            if idx in last_of:     # 仅记录锚点最后一个组合的失败
+                unknown.append("条码无效@(%d,%d)" % (int(tl[0]), int(tl[1])))
+                # 诊断图(二值化): 蓝框=裁剪区, 红框=条码带尝试位置
+                vis = cv2.cvtColor(_otsu(warp), cv2.COLOR_GRAY2BGR)
+                cv2.rectangle(vis, (lft, top), (rgt, bot), (255, 0, 0), 2)
+                for x0b, y0b, x1b, y1b in tried:
+                    cv2.rectangle(vis, (x0b, y0b), (x1b, y1b), (0, 0, 255), 1)
+                if fail_vis is None:
+                    fail_vis = vis
+                cv2.imencode(".png", vis)[1].tofile(
+                    os.path.join(diag, "诊断_失败框.png"))
             continue
         if hexname in written:      # 同码点只收第一个(防假框撞码覆盖)
+            finished.add(tl)        # 该框真实存在且已收录
             continue
+        if progress:
+            progress("裁剪", done, total)
         cv2.imencode(".png", bw)[1].tofile(
             os.path.join(out_dir, hexname + ".png"))
         written.append(hexname)
+        finished.add(tl)            # 成功: 跳过同锚点剩余候选组合
+        if progress:
+            progress("保存", done, total)
         # 记录灰框四角(源图 px): 最终框角经 Hc⁻¹、M2⁻¹、Minv 合成映射回源图
         Hinv = np.linalg.inv(Hc)
         M2h = np.eye(3, dtype=np.float64)
         M2h[:2] = M2
         Minh = np.eye(3, dtype=np.float64)
         Minh[:2] = Minv
-        total = Minh @ M2h @ Hinv
+        Mtotal = Minh @ M2h @ Hinv
         corners_d = np.float32([[fx0, fy0, 1.0], [fx0 + S, fy0, 1.0],
                                 [fx0 + S, fy0 + S, 1.0], [fx0, fy0 + S, 1.0]])
-        ck = corners_d @ total.T
+        ck = corners_d @ Mtotal.T
         cells.append((ck[:, :2] / ck[:, 2:3]).tolist())
         # ---- 诊断标注: 绿圈=定位符, 蓝框=字框 ----
         vis = cv2.cvtColor(warp, cv2.COLOR_GRAY2BGR)

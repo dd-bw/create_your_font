@@ -60,6 +60,8 @@ def detect_marks(gray):
     返回 [(cx, cy, kind, unit_px)], kind 恒为 'finder',
     unit_px = 定位符的单模块宽度。
     """
+    # 定位符检测保留自适应 Otsu(内部机制); 输出字形的黑白边界
+    # 由 extract._otsu 固定为 #848484(132)
     _, bw = cv2.threshold(gray, 0, 255,
                           cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     dark = (bw > 0).astype(np.uint8)

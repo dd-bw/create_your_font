@@ -8,10 +8,8 @@
   - 四角: QR 式 7 模块定位符(黑白黑黑黑黑白), 小巧省墨且抗误判;
   - 框与框之间留 GAP 空隙, 互不重合。
 整页除定位符/条码/字符标签外均为白色, 大幅节省墨水。
-同步输出 mapping.json: 页码、框坐标(mm)、Unicode 编码。
 输出目录固定为脚本/exe 所在目录的 output/ 下(sys.frozen 判断)。
 """
-import json
 import os
 import sys
 
@@ -42,6 +40,53 @@ GRID_W = COLS * PITCH_W - GAP            # 175 mm
 GRID_H = ROWS * PITCH_H - GAP            # 290 mm(顶=QR 上缘, 底=末行环带下缘)
 MARGIN_X = 10                            # 左墨迹边距 ≈5mm(右侧留 ~20mm)
 MARGIN_Y = 1.2                           # 垂直居中: 上下墨迹边距各 ≈2.4mm
+
+
+def layout_for(write_mm):
+    """按写字区边长自动安排布局 → 布局参数 dict。
+
+    - QR/标记行随边长收缩(QR 恒不超字框), 定位符尺寸固定(可读性下限);
+    - 行列数按 A4 几何取最多, 上下边距居中、左边距保持薄(~5mm)。
+    """
+    write = float(write_mm)
+    qr = min(10.5, max(6.0, write - 0.5))
+    bar_row = qr + 1.5
+    pitch_w = write + GAP
+    pitch_h = write + GAP + bar_row
+    # 左边距固定 10mm 时网格可用的最大宽度 = 210-10-FINDER(右侧定位符伸出)
+    cols = max(1, int((210 - 10 - FINDER + GAP) / pitch_w))
+    grid_w = cols * pitch_w - GAP
+    if 10 + grid_w + FINDER > 210:       # 右侧放不下定位符 → 水平居中
+        mx = (210 - grid_w) / 2.0
+    else:
+        mx = 10
+    # 行数约束: 1.2mm 上边距 + 网格 + 底部定位符伸出 ≤ 297
+    rows = max(1, int((297 - FINDER - 1.2 + GAP) / pitch_h))
+    grid_h = rows * pitch_h - GAP
+    # 垂直居中: 上边距 = 下边距(含末行定位符伸出 FINDER)
+    my = max(1.2, (297 - grid_h - FINDER) / 2.0)
+    return {"write": write, "qr_size": qr, "bar_row": bar_row,
+            "pitch_w": pitch_w, "pitch_h": pitch_h,
+            "rows": rows, "cols": cols,
+            "grid_w": grid_w, "grid_h": grid_h,
+            "margin_x": mx, "margin_y": my}
+
+
+def apply_layout(write_mm):
+    """把模块级布局常量切到指定写字区边长(生成 PDF/识别前调用)。"""
+    global WRITE, QR_SIZE, QR_X, BAR_ROW, PITCH_W, PITCH_H
+    global ROWS, COLS, GRID_W, GRID_H, MARGIN_X, MARGIN_Y
+    l = layout_for(write_mm)
+    WRITE = l["write"]
+    QR_SIZE = l["qr_size"]
+    QR_X = (WRITE - QR_SIZE) / 2
+    BAR_ROW = l["bar_row"]
+    PITCH_W = l["pitch_w"]
+    PITCH_H = l["pitch_h"]
+    ROWS, COLS = l["rows"], l["cols"]
+    GRID_W, GRID_H = l["grid_w"], l["grid_h"]
+    MARGIN_X, MARGIN_Y = l["margin_x"], l["margin_y"]
+    return l
 
 _PAPER_FONT = None
 
@@ -135,24 +180,18 @@ def draw_finder(c, x, y):
     c.rect(x + 2 * s, y + 2 * s, 3 * s, 3 * s, stroke=0, fill=1)
 
 
-def generate_pdf(chars, pdf_path, mapping_path):
-    """生成练习纸 PDF + mapping.json。返回页数。
+def generate_pdf(chars, pdf_path):
+    """生成练习纸 PDF。返回页数。
 
-    所有格位都画定位符(含空框), 保证页面四角永远有定位锚点;
-    mapping 只记录有字符的框。
+    所有格位都画定位符(含空框), 保证页面四角永远有定位锚点。
     """
     pages = group_pages(chars, ROWS, COLS)
     c = canvas.Canvas(pdf_path, pagesize=A4)
-    mapping = {"paper": "A4", "rows": ROWS, "cols": COLS,
-               "write_mm": WRITE, "pitch_w_mm": PITCH_W,
-               "pitch_h_mm": PITCH_H, "bar_row_mm": BAR_ROW,
-               "finder_mm": FINDER, "pages": []}
     font = _sample_font()
 
     npages = max(1, len(pages))
     for pno in range(npages):
         page_chars = pages[pno] if pno < len(pages) else []
-        boxes = []
         for idx in range(ROWS * COLS):
             row, col = divmod(idx, COLS)
             # 没有字的地方不留字框: 空格位什么都不画
@@ -207,50 +246,14 @@ def generate_pdf(chars, pdf_path, mapping_path):
                 # 环带(y[-0.7, 0])和 Micro QR(x[QR_X, QR_X+QR_SIZE])均不重叠
                 c.drawString((x0 + QR_X + QR_SIZE + 0.4) * mm,
                              (PAGE_H / mm - (y0 - 3.6)) * mm, ch)
-            boxes.append({"cp": cp, "char": ch, "hex": format(cp, "04X"),
-                          "x_mm": round(x0, 2), "y_mm": round(y0, 2),
-                          "w_mm": WRITE, "h_mm": WRITE})
-        mapping["pages"].append({"page": pno + 1, "boxes": boxes})
         c.showPage()
     c.save()
-
-    with open(mapping_path, "w", encoding="utf-8") as f:
-        json.dump(mapping, f, ensure_ascii=False, indent=1)
     return npages
-
-
-def write_mapping(chars, mapping_path):
-    """按字符清单重建 mapping.json(不生成 PDF)。
-
-    用于 cut/ 字形被手动增删后, 让字框清单与字库保持同步。
-    返回页数。
-    """
-    pages = group_pages(chars, ROWS, COLS)
-    mapping = {"paper": "A4", "rows": ROWS, "cols": COLS,
-               "write_mm": WRITE, "pitch_w_mm": PITCH_W,
-               "pitch_h_mm": PITCH_H, "bar_row_mm": BAR_ROW,
-               "finder_mm": FINDER, "pages": []}
-    for pno, page_chars in enumerate(pages):
-        boxes = []
-        for idx, ch in enumerate(page_chars):
-            if not ch:
-                continue
-            row, col = divmod(idx, COLS)
-            boxes.append({"cp": ord(ch), "char": ch,
-                          "hex": format(ord(ch), "04X"),
-                          "x_mm": round(MARGIN_X + col * PITCH_W, 2),
-                          "y_mm": round(MARGIN_Y + row * PITCH_H + BAR_ROW, 2),
-                          "w_mm": WRITE, "h_mm": WRITE})
-        mapping["pages"].append({"page": pno + 1, "boxes": boxes})
-    with open(mapping_path, "w", encoding="utf-8") as f:
-        json.dump(mapping, f, ensure_ascii=False, indent=1)
-    return len(pages)
 
 
 if __name__ == "__main__":
     from .chars import parse_chars
     chars = parse_chars("U+4E00-U+4E0B 你好世界")
     out = output_dir()
-    n = generate_pdf(chars, os.path.join(out, "sheet.pdf"),
-                     os.path.join(out, "mapping.json"))
+    n = generate_pdf(chars, os.path.join(out, "sheet.pdf"))
     print("pages:", n, "→", out)
