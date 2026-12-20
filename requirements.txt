@@ -1,0 +1,14 @@
+# 核心依赖(必装)
+reportlab>=4.0        # 练习纸 PDF 生成
+opencv-python>=4.8    # 图像预处理 / 透视矫正
+numpy>=1.24
+fontTools>=4.40       # 矢量化写字形 + TTF 打包/验证
+
+# 可选: 屏幕框选采集(不装则不能用屏幕采集, 摄像头/上传不受影响)
+# Pillow>=10.0
+
+# 可选: 拖拽上传(tkinter 拖拽增强, 不装也能用按钮上传)
+# tkinterdnd2>=0.4
+
+# 可选: 方案 A 矢量化(potrace 命令行, �自行安装并加入 PATH)
+# Windows: winget install potrace  或 https://potrace.sourceforge.net
