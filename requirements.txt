@@ -10,5 +10,5 @@ fontTools>=4.40       # 矢量化写字形 + TTF 打包/验证
 # 可选: 拖拽上传(tkinter 拖拽增强, 不装也能用按钮上传)
 # tkinterdnd2>=0.4
 
-# 可选: 方案 A 矢量化(potrace 命令行, �自行安装并加入 PATH)
+# 可选: 方案 A 矢量化(potrace 命令行, 自行安装并加入 PATH)
 # Windows: winget install potrace  或 https://potrace.sourceforge.net
