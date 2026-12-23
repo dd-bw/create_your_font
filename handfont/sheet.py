@@ -91,11 +91,15 @@ def apply_layout(write_mm):
 _PAPER_FONT = None
 
 
+def app_dir():
+    """exe/脚本所在目录(离线试字页等放在 output 外)。"""
+    return os.path.dirname(sys.executable) if getattr(sys, "frozen", False) \
+        else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
 def output_dir():
     """输出目录: exe/脚本所在目录的 output/(便携友好)。"""
-    base = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) \
-        else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    d = os.path.join(base, "output")
+    d = os.path.join(app_dir(), "output")
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -239,13 +243,14 @@ def generate_pdf(chars, pdf_path):
             #    写字区内部保持纯白
             draw_qr(c, x0 + QR_X, y0 - BAR_ROW, cp)
             if font:
-                c.setFont(font, CHAR_H * mm)
+                # 样字放字码右侧: 顶边与字码顶边对齐(基线 = 码顶 + 0.88em),
+                # 高度不超带宽(留 2.5mm 给角点), 小字框不再卡入角点定位符
+                size = min(CHAR_H, BAR_ROW - 2.5)
+                c.setFont(font, size * mm)
                 c.setFillColorRGB(0, 0, 0)
-                # 字符标签放在码右侧空带内并抬高基线(字身占
-                # y[-8.5, -3.6]mm): 与 TL/TR 定位符(y[-2.45, +2.45])、
-                # 环带(y[-0.7, 0])和 Micro QR(x[QR_X, QR_X+QR_SIZE])均不重叠
                 c.drawString((x0 + QR_X + QR_SIZE + 0.4) * mm,
-                             (PAGE_H / mm - (y0 - 3.6)) * mm, ch)
+                             (PAGE_H / mm - (y0 - BAR_ROW + 0.88 * size)) * mm,
+                             ch)
         c.showPage()
     c.save()
     return npages

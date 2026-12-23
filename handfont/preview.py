@@ -6,6 +6,8 @@ import html
 import json
 import os
 
+from . import sheet
+
 HTML_TMPL = """<!DOCTYPE html>
 <html lang="zh">
 <head>
@@ -74,7 +76,8 @@ def write_html_preview(ttf_path, codepoints):
                      .replace("__CHARS__", grid)
                      .replace("__COVERED__", covered)
                      .replace("__SAMPLE__", html.escape(sample)))
-    path = os.path.join(os.path.dirname(ttf_path), "离线试字.html")
+    # 离线试字页放在 output 外(脚本/exe 目录), 不随项目切换而移动
+    path = os.path.join(sheet.app_dir(), "离线试字.html")
     with open(path, "w", encoding="utf-8") as f:
         f.write(page)
     return path

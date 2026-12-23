@@ -6,3 +6,9 @@ ls/
 
 # 生成的输出文件(手写字库/字体/练习纸等, 不入库)
 output/
+
+# 离线试字页(在 output 外)
+离线试字.html
+
+# 上次打开的项目名(与 main.py 同目录)
+_last_project.txt

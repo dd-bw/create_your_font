@@ -9,17 +9,20 @@
 """
 import numpy as np
 import os
+import shutil
 import sys
 import threading
+import time
 
 import tkinter as tk
 import tkinter.ttk as ttk
-from tkinter import filedialog, messagebox, scrolledtext
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from handfont import sheet, imaging, extract, vector, build_ttf, verify
 from handfont import capture, preview, ttfimport
+from handfont import projects
 
 try:                                        # 可选: 拖拽上传
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -29,7 +32,9 @@ except Exception:
     ROOT = tk.Tk()
     HAS_DND = False
 
-OUT = sheet.output_dir()                    # exe/脚本目录下的 output/
+PROJECTS_ROOT = sheet.output_dir()          # 项目根: exe/脚本目录下的 output/
+MARKER_PATH = os.path.join(sheet.app_dir(), "_last_project.txt")
+OUT = PROJECTS_ROOT                         # 当前项目目录(启动时 set_project 修正)
 CUT_DIR = os.path.join(OUT, "cut")
 TTF_PATH = os.path.join(OUT, "MyFont.ttf")
 
@@ -347,6 +352,20 @@ def delete_glyph(hexname):
     refresh_previews()
 
 
+def update_mtime_label():
+    """刷新项目条右侧的最后修改时间(取当前项目目录里最新 mtime)。"""
+    latest = 0
+    for base, _dirs, files in os.walk(OUT):
+        for f in files:
+            try:
+                latest = max(latest, os.path.getmtime(os.path.join(base, f)))
+            except OSError:
+                pass
+    if latest:
+        lbl_mtime.configure(text=time.strftime(
+            "%Y-%m-%d %H:%M:%S", time.localtime(latest)))
+
+
 def refresh_previews():
     """重建字形预览: 每个已裁切字显示 缩略图+字符+删除按钮。"""
     for w in prev_inner.winfo_children():
@@ -387,8 +406,141 @@ def refresh_previews():
         tk.Label(prev_inner, text="…还有 %d 字" % hidden,
                  font=("Segoe UI", 9)).pack(side="left", padx=6)
     cnt.configure(text="已裁切 %d 字" % len(hexnames))
+    update_mtime_label()
     prev_canvas.update_idletasks()
     prev_canvas.configure(scrollregion=prev_canvas.bbox("all"))
+
+
+# ---------------- 字体项目 ----------------
+def set_project(name):
+    """切换当前字体项目: 更新路径全局、右上角按钮文字并刷新预览。"""
+    global OUT, CUT_DIR, TTF_PATH
+    _state["project"] = name
+    OUT = os.path.join(PROJECTS_ROOT, name)
+    CUT_DIR = os.path.join(OUT, "cut")
+    TTF_PATH = os.path.join(OUT, "MyFont.ttf")
+    projects.ensure_dirs(PROJECTS_ROOT, name)
+    projects.save_current(MARKER_PATH, name)
+    btn_project.configure(text=name)
+    refresh_previews()
+
+
+def open_projects():
+    """字体项目管理弹窗: 模态(禁止操作主窗口), 始终在主窗口上方。
+
+    项目清单现场扫描 output/ 的一级子目录得到, 因此把别处的项目
+    文件夹直接粘贴进 output/ 也能被识别导入。
+    """
+    top = tk.Toplevel(ROOT)
+    top.title("字体项目")
+    top.transient(ROOT)
+    top.attributes("-topmost", True)
+    top.grab_set()
+    top.geometry("380x440")
+    cur_lbl = tk.Label(top, anchor="w", justify="left")
+    cur_lbl.pack(fill="x", padx=10, pady=(10, 2))
+    frm = tk.Frame(top)
+    frm.pack(fill="both", expand=True, padx=10)
+    lb = tk.Listbox(frm)
+    sb = tk.Scrollbar(frm, command=lb.yview)
+    lb.configure(yscrollcommand=sb.set)
+    sb.pack(side="right", fill="y")
+    lb.pack(side="left", fill="both", expand=True)
+
+    def reload_list():
+        lb.delete(0, "end")
+        for n in projects.list_projects(PROJECTS_ROOT):
+            lb.insert("end", ("▶ " if n == _state["project"] else "") + n)
+        cur_lbl.configure(text="当前项目: " + _state["project"])
+
+    def selected():
+        sel = lb.curselection()
+        if not sel:
+            messagebox.showwarning("字体项目", "先在列表中选择一个项目",
+                                   parent=top)
+            return None
+        return lb.get(sel[0]).replace("▶ ", "")
+
+    def do_switch():
+        name = selected()
+        if name and name != _state["project"]:
+            set_project(name)
+            log("已切换到字体项目: %s" % name)
+        top.destroy()
+
+    def do_rename():
+        name = selected()
+        if not name:
+            return
+        new = simpledialog.askstring("重命名项目", "输入新名称:",
+                                     initialvalue=name, parent=top)
+        if not new or new == name:
+            return
+        new = new.strip()
+        if not projects.valid_name(new):
+            messagebox.showwarning("字体项目",
+                                   "名称不能为空且不能含 \\/:*?\"<>|",
+                                   parent=top)
+        elif new in projects.list_projects(PROJECTS_ROOT):
+            messagebox.showwarning("字体项目", "已存在同名项目", parent=top)
+        else:
+            try:
+                projects.rename_project(PROJECTS_ROOT, name, new)
+            except OSError as e:
+                messagebox.showerror("字体项目", str(e), parent=top)
+                return
+            if _state["project"] == name:
+                set_project(new)
+            log("项目 %s 已重命名为 %s" % (name, new))
+            reload_list()
+
+    def do_delete():
+        name = selected()
+        if not name:
+            return
+        if not messagebox.askyesno(
+                "删除项目", "确定删除项目「%s」?\n该项目的手写字形将被永久删除!"
+                % name, parent=top):
+            return
+        if not messagebox.askyesno("再次确认", "真的删除?此操作不可恢复!",
+                                   parent=top):
+            return
+        projects.delete_project(PROJECTS_ROOT, name)
+        log("已删除字体项目: %s" % name)
+        if _state["project"] == name:
+            rest = projects.list_projects(PROJECTS_ROOT)
+            set_project(rest[0] if rest else "project1")
+        reload_list()
+
+    def do_new():
+        name = ent.get().strip()
+        if not projects.valid_name(name):
+            messagebox.showwarning(
+                "字体项目", "请输入合法的项目名(不能含 \\/:*?\"<>|)",
+                parent=top)
+            return
+        if name in projects.list_projects(PROJECTS_ROOT):
+            messagebox.showwarning("字体项目", "已存在同名项目", parent=top)
+            return
+        projects.ensure_dirs(PROJECTS_ROOT, name)
+        log("已新建字体项目: %s" % name)
+        set_project(name)
+        reload_list()
+
+    btns = tk.Frame(top)
+    btns.pack(fill="x", padx=10, pady=4)
+    tk.Button(btns, text="切换", command=do_switch).pack(
+        side="left", expand=True, fill="x", padx=2)
+    tk.Button(btns, text="重命名", command=do_rename).pack(
+        side="left", expand=True, fill="x", padx=2)
+    tk.Button(btns, text="删除", command=do_delete).pack(
+        side="left", expand=True, fill="x", padx=2)
+    bottom = tk.Frame(top)
+    bottom.pack(fill="x", padx=10, pady=(0, 10))
+    ent = tk.Entry(bottom)
+    ent.pack(side="left", expand=True, fill="x")
+    tk.Button(bottom, text="新建", command=do_new).pack(side="left", padx=4)
+    reload_list()
 
 
 # ---------------- 打包 TTF ----------------
@@ -461,6 +613,13 @@ def np_fromfile_img(path):
 
 # ---------------- UI ----------------
 ROOT.title("HandFont 手写字体生成器")
+# 标题栏下方的小条: 左=字体项目按钮, 右=当前项目最后修改时间
+projbar = tk.Frame(ROOT)
+projbar.pack(side="top", fill="x")
+btn_project = tk.Button(projbar, text="字体项目", command=open_projects)
+btn_project.pack(side="left", padx=6, pady=2)
+lbl_mtime = tk.Label(projbar, text="", anchor="e")
+lbl_mtime.pack(side="right", padx=6)
 ROOT.geometry("900x600")
 
 tk.Label(ROOT, text="① 字符清单(支持 U+4E00-U+4E5F 范围/直接粘贴, 自动去重)")
@@ -706,6 +865,11 @@ if HAS_DND:
     ROOT.drop_target_register(DND_FILES)
     ROOT.dnd_bind("<<Drop>>", on_drop)
 
-log("输出目录: " + OUT)
-refresh_previews()
-ROOT.mainloop()
+moved = projects.migrate_legacy(PROJECTS_ROOT)
+if moved:
+    log("已将旧数据整理进项目 project1: %s" % ", ".join(moved))
+set_project(projects.load_current(MARKER_PATH, PROJECTS_ROOT))
+log("当前项目目录: " + OUT)
+
+if __name__ == "__main__":
+    ROOT.mainloop()
